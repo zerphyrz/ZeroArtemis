@@ -21,6 +21,7 @@ import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
+import com.limelight.computers.LocalNetworks;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
@@ -98,6 +99,10 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.preference.PreferenceManager;
 
+import android.os.SystemClock;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import android.os.Looper;
 import java.io.ByteArrayInputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -233,6 +238,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public static final String EXTRA_VDISPLAY = "VirtualDisplay";
     public static final String EXTRA_SERVER_COMMANDS = "ServerCommands";
 
+    private static final String EXTRA_RECONNECTS = "Reconnects";
+    private static final int MAX_RECONNECTS = 8;
+    private static final int RECONNECT_DELAY_MS = 1500;
+    private long connectedSinceMs;
+
     public static final String CLIPBOARD_IDENTIFIER = "ArtemisStreaming";
 
     private String host;
@@ -294,7 +304,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
 
         // Start the spinner
-        spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_establishing_title),
+        boolean reconnecting = getIntent().getIntExtra(EXTRA_RECONNECTS, 0) > 0;
+        spinner = SpinnerDialog.displayDialog(this, getResources().getString(reconnecting ? R.string.conn_reconnecting_title : R.string.conn_establishing_title),
                 getResources().getString(R.string.conn_establishing_msg), true);
 
         // Read the stream preferences
@@ -404,7 +415,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Warn the user if they're on a metered connection
         ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (connMgr.isActiveNetworkMetered()) {
+        if (connMgr.isActiveNetworkMetered() && !isHostOnLocalNetwork()) {
             displayTransientMessage(getResources().getString(R.string.conn_metered));
         }
 
@@ -518,7 +529,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     }
                 },
                 tombstonePrefs.getInt("CrashCount", 0),
-                connMgr.isActiveNetworkMetered(),
+                connMgr.isActiveNetworkMetered() && !isHostOnLocalNetwork(),
                 willStreamHdr,
                 shouldInvertDecoderResolution,
                 glPrefs.glRenderer,
@@ -2888,11 +2899,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean stageFailed(final String stage, final int portFlags, final int errorCode) {
-        // Perform a connection test if the failure could be due to a blocked port
-        // This does network I/O, so don't do it on the main thread.
-        final int portTestResult = MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER, 443, portFlags);
-
-        if (errorCode == 0 && portFlags != 0 && (portTestResult == MoonBridge.ML_TEST_RESULT_INCONCLUSIVE || portTestResult == 0)) {
+        if (errorCode == 0 && portFlags != 0) {
             spinner.setMessage(getResources().getString(R.string.unlocking_or_starting));
             return true;
         }
@@ -2908,6 +2915,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
                     LimeLog.severe(stage + " failed: " + errorCode);
+
+                    // The network may need a moment to come back
+                    int reconnects = getIntent().getIntExtra(EXTRA_RECONNECTS, 0);
+                    if (reconnects > 0 && reconnects < MAX_RECONNECTS && errorCode != 403) {
+                        reconnect();
+                        return;
+                    }
 
                     // If video initialization failed and the surface is still valid, display extra information for the user
                     if (stage.contains("video") && streamView.getHolder().getSurface().isValid()) {
@@ -2935,10 +2949,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                                 MoonBridge.stringifyPortFlags(portFlags, "\n");
                     }
 
-                    if (portTestResult != MoonBridge.ML_TEST_RESULT_INCONCLUSIVE && portTestResult != 0)  {
-                        dialogText += "\n\n" + getResources().getString(R.string.nettest_text_blocked);
-                    }
-
                     Dialog.displayDialog(Game.this, getResources().getString(R.string.conn_error_title), dialogText, true);
                 }
             }
@@ -2949,10 +2959,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionTerminated(final int errorCode) {
-        // Perform a connection test if the failure could be due to a blocked port
-        // This does network I/O, so don't do it on the main thread.
         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);
-        final int portTestResult = MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER,443, portFlags);
 
         runOnUiThread(new Runnable() {
             @Override
@@ -2971,47 +2978,46 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     LimeLog.severe("Connection terminated: " + errorCode);
                     stopConnection();
 
+                    if (shouldReconnect(errorCode)) {
+                        reconnect();
+                        return;
+                    }
+
                     // Display the error dialog if it was an unexpected termination.
                     // Otherwise, just finish the activity immediately.
                     if (errorCode != MoonBridge.ML_ERROR_GRACEFUL_TERMINATION) {
                         String message;
 
-                        if (portTestResult != MoonBridge.ML_TEST_RESULT_INCONCLUSIVE && portTestResult != 0) {
-                            // If we got a blocked result, that supersedes any other error message
-                            message = getResources().getString(R.string.nettest_text_blocked);
-                        }
-                        else {
-                            switch (errorCode) {
-                                case MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC:
-                                    message = getResources().getString(R.string.no_video_received_error);
-                                    break;
+                        switch (errorCode) {
+                            case MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC:
+                                message = getResources().getString(R.string.no_video_received_error);
+                                break;
 
-                                case MoonBridge.ML_ERROR_NO_VIDEO_FRAME:
-                                    message = getResources().getString(R.string.no_frame_received_error);
-                                    break;
+                            case MoonBridge.ML_ERROR_NO_VIDEO_FRAME:
+                                message = getResources().getString(R.string.no_frame_received_error);
+                                break;
 
-                                case MoonBridge.ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
-                                case MoonBridge.ML_ERROR_PROTECTED_CONTENT:
-                                    message = getResources().getString(R.string.early_termination_error);
-                                    break;
+                            case MoonBridge.ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
+                            case MoonBridge.ML_ERROR_PROTECTED_CONTENT:
+                                message = getResources().getString(R.string.early_termination_error);
+                                break;
 
-                                case MoonBridge.ML_ERROR_FRAME_CONVERSION:
-                                    message = getResources().getString(R.string.frame_conversion_error);
-                                    break;
+                            case MoonBridge.ML_ERROR_FRAME_CONVERSION:
+                                message = getResources().getString(R.string.frame_conversion_error);
+                                break;
 
-                                default:
-                                    String errorCodeString;
-                                    // We'll assume large errors are hex values
-                                    if (Math.abs(errorCode) > 1000) {
-                                        errorCodeString = Integer.toHexString(errorCode);
-                                    }
-                                    else {
-                                        errorCodeString = Integer.toString(errorCode);
-                                    }
-                                    message = getResources().getString(R.string.conn_terminated_msg) + "\n\n" +
-                                            getResources().getString(R.string.error_code_prefix) + " " + errorCodeString;
-                                    break;
-                            }
+                            default:
+                                String errorCodeString;
+                                // We'll assume large errors are hex values
+                                if (Math.abs(errorCode) > 1000) {
+                                    errorCodeString = Integer.toHexString(errorCode);
+                                }
+                                else {
+                                    errorCodeString = Integer.toString(errorCode);
+                                }
+                                message = getResources().getString(R.string.conn_terminated_msg) + "\n\n" +
+                                        getResources().getString(R.string.error_code_prefix) + " " + errorCodeString;
+                                break;
                         }
 
                         if (portFlags != 0) {
@@ -3028,6 +3034,50 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
             }
         });
+    }
+
+    // A short Wi-Fi drop ends the stream, but the game keeps running on the PC. Return to it without asking.
+    private boolean shouldReconnect(int errorCode) {
+        switch (errorCode) {
+            case MoonBridge.ML_ERROR_GRACEFUL_TERMINATION:
+            case MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC:
+            case MoonBridge.ML_ERROR_NO_VIDEO_FRAME:
+            case MoonBridge.ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
+            case MoonBridge.ML_ERROR_PROTECTED_CONTENT:
+            case MoonBridge.ML_ERROR_FRAME_CONVERSION:
+                return false;
+        }
+
+        // Give up when it keeps failing right after connecting
+        boolean wasStable = SystemClock.elapsedRealtime() - connectedSinceMs > 30000;
+        return connectedSinceMs != 0 && (wasStable || getIntent().getIntExtra(EXTRA_RECONNECTS, 0) < MAX_RECONNECTS);
+    }
+
+    private boolean isHostOnLocalNetwork() {
+        String address = getIntent().getStringExtra(EXTRA_HOST);
+        try {
+            // Names would need a DNS lookup, which isn't allowed here
+            return address != null && address.matches("[0-9.]+") && LocalNetworks.isOnLink(InetAddress.getByName(address));
+        } catch (UnknownHostException e) {
+            return false;
+        }
+    }
+
+    private void reconnect() {
+        boolean wasStable = connectedSinceMs != 0 && SystemClock.elapsedRealtime() - connectedSinceMs > 30000;
+        Intent intent = new Intent(getIntent());
+        intent.putExtra(EXTRA_RECONNECTS, wasStable ? 1 : getIntent().getIntExtra(EXTRA_RECONNECTS, 0) + 1);
+        LimeLog.info("Reconnecting after a lost connection");
+
+        spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_reconnecting_title),
+                getResources().getString(R.string.conn_establishing_msg), true);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            // Leaving the stream or cancelling the dialog also cancels this
+            if (!isFinishing() && !isDestroyed()) {
+                finish();
+                startActivity(intent);
+            }
+        }, RECONNECT_DELAY_MS);
     }
 
     @Override
@@ -3072,6 +3122,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+                connectedSinceMs = SystemClock.elapsedRealtime();
                 updatePipAutoEnter();
 
                 // Hide the mouse cursor now after a short delay.

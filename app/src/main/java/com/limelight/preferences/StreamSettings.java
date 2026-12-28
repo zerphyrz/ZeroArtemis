@@ -17,14 +17,17 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
 import androidx.fragment.app.DialogFragment;
-import androidx.preference.CheckBoxPreference;
 import androidx.preference.EditTextPreference;
 import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceCategory;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceManager;
+import androidx.preference.PreferenceGroup;
 import androidx.preference.PreferenceScreen;
+import androidx.preference.TwoStatePreference;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
 
 import com.bytehamster.lib.preferencesearch.SearchConfiguration;
 import com.bytehamster.lib.preferencesearch.SearchPreferenceResult;
@@ -41,7 +44,9 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ListView;
 import android.widget.Toast;
 
 import com.google.gson.Gson;
@@ -58,8 +63,10 @@ import com.limelight.utils.FileUriUtils;
 import com.limelight.utils.UiHelper;
 import org.json.JSONObject;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 public class StreamSettings extends AppCompatActivity implements SearchPreferenceResultListener {
@@ -70,6 +77,12 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
 
     // HACK for Android 9
     static DisplayCutout displayCutoutP;
+
+    // Wide screens have room for a list to jump between the many settings
+    private void updateCategoryList() {
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 720;
+        findViewById(R.id.settings_categories).setVisibility(wide ? View.VISIBLE : View.GONE);
+    }
 
     void reloadSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -97,6 +110,8 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
         UiHelper.setLocale(this);
 
         setContentView(R.layout.activity_stream_settings);
+        findViewById(R.id.backButton).setOnClickListener(v -> onBackPressed());
+        updateCategoryList();
 
         UiHelper.notifyNewRootView(this);
     }
@@ -122,6 +137,7 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        updateCategoryList();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
@@ -305,8 +321,55 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
         @Override
         public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
             View view = super.onCreateView(inflater, container, savedInstanceState);
-            UiHelper.applyStatusBarPadding(view);
+            UiHelper.applyNavigationBarPadding(getListView());
+            getListView().setClipToPadding(false);
+            initializeCategoryList();
             return view;
+        }
+
+        private void initializeCategoryList() {
+            List<PreferenceCategory> categories = new ArrayList<>();
+            List<CharSequence> titles = new ArrayList<>();
+            PreferenceScreen screen = getPreferenceScreen();
+            for (int i = 0; i < screen.getPreferenceCount(); i++) {
+                Preference preference = screen.getPreference(i);
+                if (preference instanceof PreferenceCategory && !TextUtils.isEmpty(preference.getTitle())) {
+                    categories.add((PreferenceCategory) preference);
+                    titles.add(preference.getTitle());
+                }
+            }
+
+            ListView list = requireActivity().findViewById(R.id.settings_categories);
+            list.setAdapter(new ArrayAdapter<>(requireContext(), R.layout.settings_category, titles));
+            list.setItemChecked(0, true);
+            UiHelper.applyNavigationBarPadding(list);
+
+            RecyclerView settings = getListView();
+            LinearLayoutManager layout = (LinearLayoutManager) settings.getLayoutManager();
+            list.setOnItemClickListener((parent, view, position, id) -> {
+                settings.stopScroll();
+                layout.scrollToPositionWithOffset(getPosition(categories.get(position)), 0);
+            });
+            settings.addOnScrollListener(new RecyclerView.OnScrollListener() {
+                @Override
+                public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
+                    // Jumping also ends up here, with dy = 0. Keep the selected category then.
+                    if (dy == 0) {
+                        return;
+                    }
+                    int current = 0;
+                    for (int i = 0; i < categories.size(); i++) {
+                        if (getPosition(categories.get(i)) <= layout.findFirstVisibleItemPosition()) {
+                            current = i;
+                        }
+                    }
+                    list.setItemChecked(current, true);
+                }
+            });
+        }
+
+        private int getPosition(Preference preference) {
+            return ((PreferenceGroup.PreferencePositionCallback) getListView().getAdapter()).getPreferenceAdapterPosition(preference);
         }
 
         @Override
@@ -684,7 +747,7 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
                     LimeLog.info("Disabling HDR toggle on old broken SHIELD TV firmware");
                     PreferenceCategory category =
                             (PreferenceCategory) findPreference("category_video_settings");
-                    CheckBoxPreference hdrPref = (CheckBoxPreference) category.findPreference("checkbox_enable_hdr");
+                    TwoStatePreference hdrPref = (TwoStatePreference) category.findPreference("checkbox_enable_hdr");
                     hdrPref.setEnabled(false);
                     hdrPref.setChecked(false);
                     hdrPref.setSummary("Update the firmware on your NVIDIA SHIELD Android TV to enable HDR");

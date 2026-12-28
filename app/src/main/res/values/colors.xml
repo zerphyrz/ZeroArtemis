@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Black, white and grey like the icon. Color only ever means a state. Same palette as ZeroApollo. -->
+<resources>
+    <color name="z_bg">#0B0C0E</color>
+    <color name="z_surface">#131518</color>
+    <color name="z_raised">#1B1E22</color>
+    <color name="z_line">#272B31</color>
+    <color name="z_text">#E9EBEE</color>
+    <color name="z_muted">#9AA1AB</color>
+    <color name="z_ok">#35C46A</color>
+    <color name="z_warn">#E0A83A</color>
+    <color name="z_off">#5A616B</color>
+</resources>

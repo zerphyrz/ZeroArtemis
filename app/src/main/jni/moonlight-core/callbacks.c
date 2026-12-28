@@ -1,6 +1,8 @@
 #include <jni.h>
 
+#include <math.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <Limelight.h>
@@ -12,6 +14,8 @@
 
 static OpusMSDecoder* Decoder;
 static OPUS_MULTISTREAM_CONFIGURATION OpusConfig;
+static float* DecodedSamples;
+static float SoftClipState[AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT];
 
 static JavaVM *JVM;
 static pthread_key_t JniEnvKey;
@@ -222,6 +226,14 @@ int BridgeArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusCon
             return -1;
         }
 
+        memset(SoftClipState, 0, sizeof(SoftClipState));
+        DecodedSamples = malloc(sizeof(float) * opusConfig->channelCount * opusConfig->samplesPerFrame);
+        if (DecodedSamples == NULL) {
+            opus_multistream_decoder_destroy(Decoder);
+            (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeArCleanupMethod);
+            return -1;
+        }
+
         // We know ahead of time what the buffer size will be for decoded audio, so pre-allocate it
         DecodedAudioBuffer = (*env)->NewGlobalRef(env, (*env)->NewShortArray(env, opusConfig->channelCount * opusConfig->samplesPerFrame));
     }
@@ -245,6 +257,8 @@ void BridgeArCleanup() {
     JNIEnv* env = GetThreadEnv();
 
     opus_multistream_decoder_destroy(Decoder);
+    free(DecodedSamples);
+    DecodedSamples = NULL;
 
     (*env)->DeleteGlobalRef(env, DecodedAudioBuffer);
 
@@ -254,15 +268,23 @@ void BridgeArCleanup() {
 void BridgeArDecodeAndPlaySample(char* sampleData, int sampleLength) {
     JNIEnv* env = GetThreadEnv();
 
-    jshort* decodedData = (*env)->GetPrimitiveArrayCritical(env, DecodedAudioBuffer, NULL);
-
-    int decodeLen = opus_multistream_decode(Decoder,
-                                            (const unsigned char*)sampleData,
-                                            sampleLength,
-                                            decodedData,
-                                            OpusConfig.samplesPerFrame,
-                                            0);
+    int decodeLen = opus_multistream_decode_float(Decoder,
+                                                  (const unsigned char*)sampleData,
+                                                  sampleLength,
+                                                  DecodedSamples,
+                                                  OpusConfig.samplesPerFrame,
+                                                  0);
     if (decodeLen > 0) {
+        int count = decodeLen * OpusConfig.channelCount;
+
+        // Loud moments can exceed the 16-bit range. Round them off, because cutting them distorts.
+        opus_pcm_soft_clip(DecodedSamples, decodeLen, OpusConfig.channelCount, SoftClipState);
+
+        jshort* decodedData = (*env)->GetPrimitiveArrayCritical(env, DecodedAudioBuffer, NULL);
+        for (int i = 0; i < count; i++) {
+            decodedData[i] = (jshort)lrintf(DecodedSamples[i] * 32767.0f);
+        }
+
         // We must release the array elements before making further JNI calls
         (*env)->ReleasePrimitiveArrayCritical(env, DecodedAudioBuffer, decodedData, 0);
 
@@ -271,10 +293,6 @@ void BridgeArDecodeAndPlaySample(char* sampleData, int sampleLength) {
             // We will crash here
             (*JVM)->DetachCurrentThread(JVM);
         }
-    }
-    else {
-        // We can abort here to avoid the copy back since no data was modified
-        (*env)->ReleasePrimitiveArrayCritical(env, DecodedAudioBuffer, decodedData, JNI_ABORT);
     }
 }
 

@@ -8,6 +8,8 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.audiofx.AudioEffect;
 import android.os.Build;
+import android.os.Process;
+import android.os.SystemClock;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.av.audio.AudioRenderer;
@@ -18,7 +20,12 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private final Context context;
     private final boolean enableAudioFx;
 
+    // Room for a stalled network to catch up. The pacer decides how much of it is used.
+    private static final int CAPACITY_MS = 250;
+
     private AudioTrack track;
+    private AudioPacer pacer;
+    private boolean raisedPriority;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -95,58 +102,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
         bytesPerFrame = audioConfiguration.channelCount * samplesPerFrame * 2;
 
-        // We're not supposed to request less than the minimum
-        // buffer size for our buffer, but it appears that we can
-        // do this on many devices and it lowers audio latency.
-        // We'll try the small buffer size first and if it fails,
-        // use the recommended larger buffer size.
+        // The track gets a large buffer, but AudioPacer keeps it nearly empty while the network is stable.
+        // Before Android 7, playback only starts when the whole buffer is full, so it has to be smaller there.
+        int capacityMs = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ? CAPACITY_MS : 60;
+        int bufferSize = Math.max(AudioTrack.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT),
+                sampleRate / 1000 * capacityMs * audioConfiguration.channelCount * 2);
 
-        for (int i = 0; i < 4; i++) {
-            boolean lowLatency;
-            int bufferSize;
+        // Round to next frame
+        bufferSize = (((bufferSize + (bytesPerFrame - 1)) / bytesPerFrame) * bytesPerFrame);
 
-            // We will try:
-            // 1) Small buffer, low latency mode
-            // 2) Large buffer, low latency mode
-            // 3) Small buffer, standard mode
-            // 4) Large buffer, standard mode
-
-            switch (i) {
-                case 0:
-                case 1:
-                    lowLatency = true;
-                    break;
-                case 2:
-                case 3:
-                    lowLatency = false;
-                    break;
-                default:
-                    // Unreachable
-                    throw new IllegalStateException();
-            }
-
-            switch (i) {
-                case 0:
-                case 2:
-                    bufferSize = bytesPerFrame * 2;
-                    break;
-
-                case 1:
-                case 3:
-                    // Try the larger buffer size
-                    bufferSize = Math.max(AudioTrack.getMinBufferSize(sampleRate,
-                            channelConfig,
-                            AudioFormat.ENCODING_PCM_16BIT),
-                            bytesPerFrame * 2);
-
-                    // Round to next frame
-                    bufferSize = (((bufferSize + (bytesPerFrame - 1)) / bytesPerFrame) * bytesPerFrame);
-                    break;
-                default:
-                    // Unreachable
-                    throw new IllegalStateException();
-            }
-
+        for (boolean lowLatency : new boolean[] {true, false}) {
             // Skip low latency options if hardware sample rate doesn't match the content
             if (AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC) != sampleRate && lowLatency) {
                 continue;
@@ -177,6 +142,11 @@ public class AndroidAudioRenderer implements AudioRenderer {
             }
         }
 
+        if (track != null) {
+            pacer = new AudioPacer(new TrackOutput(audioConfiguration.channelCount), sampleRate, audioConfiguration.channelCount);
+        }
+        raisedPriority = false;
+
         if (track == null) {
             // Couldn't create any audio track for playback
             return -2;
@@ -185,18 +155,70 @@ public class AndroidAudioRenderer implements AudioRenderer {
         return 0;
     }
 
+    private class TrackOutput implements AudioPacer.Output {
+        private final int channels;
+        private int writtenFrames;
+        private boolean waitingForStart;
+        private int headBeforeStart;
+
+        TrackOutput(int channels) {
+            this.channels = channels;
+        }
+
+        @Override
+        public int bufferedFrames() {
+            int head = track.getPlaybackHeadPosition();
+            if (waitingForStart && head != headBeforeStart) {
+                // It plays, so the full capacity may be used without adding latency
+                waitingForStart = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    track.setBufferSizeInFrames(track.getBufferCapacityInFrames());
+                }
+            }
+
+            // Both wrap around after some hours, their difference stays correct
+            return writtenFrames - head;
+        }
+
+        @Override
+        public int underruns() {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ? track.getUnderrunCount() : 0;
+        }
+
+        @Override
+        public void refill(int frames) {
+            // An idle track only starts to play once its buffer is full
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                waitingForStart = true;
+                headBeforeStart = track.getPlaybackHeadPosition();
+                track.setBufferSizeInFrames(frames);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                track.setStartThresholdInFrames(frames);
+            }
+        }
+
+        @Override
+        public void write(short[] samples, int count) {
+            int written = track.write(samples, 0, count);
+            if (written > 0) {
+                writtenFrames += written / channels;
+            }
+        }
+    }
+
     @Override
     public void playDecodedAudio(short[] audioData) {
-        // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
-        if (MoonBridge.getPendingAudioDuration() < 40) {
-            // This will block until the write is completed. That can cause a backlog
-            // of pending audio data, so we do the above check to be able to bound
-            // latency at 40 ms in that situation.
-            track.write(audioData, 0, audioData.length);
+        if (!raisedPriority) {
+            raisedPriority = true;
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+            } catch (SecurityException e) {
+                e.printStackTrace();
+            }
         }
-        else {
-            LimeLog.info("Too much pending audio data: " + MoonBridge.getPendingAudioDuration() +" ms");
-        }
+
+        pacer.play(audioData, MoonBridge.getPendingAudioDuration(), SystemClock.elapsedRealtime());
     }
 
     @Override

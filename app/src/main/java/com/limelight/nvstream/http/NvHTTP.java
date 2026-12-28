@@ -92,7 +92,17 @@ public class NvHTTP {
         this.serverCert = serverCert;
     }
 
-    private static X509TrustManager getDefaultTrustManager() {
+    private static X509TrustManager cachedDefaultTrustManager;
+
+    private static synchronized X509TrustManager getDefaultTrustManager() {
+        // Loading the system's certificates is slow and this is needed for every request
+        if (cachedDefaultTrustManager == null) {
+            cachedDefaultTrustManager = loadDefaultTrustManager();
+        }
+        return cachedDefaultTrustManager;
+    }
+
+    private static X509TrustManager loadDefaultTrustManager() {
         try {
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init((KeyStore) null);

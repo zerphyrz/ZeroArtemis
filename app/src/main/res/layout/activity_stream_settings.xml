@@ -1,8 +1,48 @@
-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-    android:id="@+id/stream_settings"
-    android:layout_width="fill_parent"
-    android:layout_height="fill_parent"
-    tools:context=".preferences.StreamSettings">
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
 
-</RelativeLayout>
+    <LinearLayout
+        style="@style/ZHeader"
+        android:paddingLeft="12dp"
+        android:paddingRight="24dp">
+
+        <ImageButton
+            android:id="@+id/backButton"
+            style="@style/ZIconButton"
+            android:contentDescription="@string/back"
+            android:src="@drawable/z_back" />
+
+        <TextView
+            style="@style/ZTitle"
+            android:layout_marginLeft="8dp"
+            android:text="@string/settings" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal">
+
+        <ListView
+            android:id="@+id/settings_categories"
+            android:layout_width="280dp"
+            android:layout_height="match_parent"
+            android:choiceMode="singleChoice"
+            android:clipToPadding="false"
+            android:divider="@null"
+            android:listSelector="@android:color/transparent"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp"
+            android:paddingBottom="24dp"
+            android:visibility="gone" />
+
+        <FrameLayout
+            android:id="@+id/stream_settings"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1" />
+    </LinearLayout>
+</LinearLayout>

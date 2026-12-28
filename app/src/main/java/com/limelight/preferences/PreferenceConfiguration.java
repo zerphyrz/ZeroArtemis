@@ -1,8 +1,12 @@
 package com.limelight.preferences;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Point;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.os.Build;
 import android.view.Display;
 
@@ -614,6 +618,51 @@ public class PreferenceConfiguration {
         // https://www.nvidia.com/en-us/geforce/forums/notifications/comment/155192/
         return Build.MANUFACTURER.equalsIgnoreCase("NVIDIA") &&
                 Build.FINGERPRINT.contains("PPR1.180610.011/4079208_2235.1395");
+    }
+
+    // Stream exactly as many pixels as the display has, otherwise the picture gets stretched and looks soft
+    public static void chooseDefaultResolution(Activity activity) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        if (prefs.contains(RESOLUTION_PREF_STRING) || prefs.contains(LEGACY_RES_FPS_PREF_STRING)) {
+            return;
+        }
+
+        Point size = new Point();
+        activity.getWindowManager().getDefaultDisplay().getRealSize(size);
+        int width = Math.max(size.x, size.y) & ~1;
+        int height = Math.min(size.x, size.y) & ~1;
+        if (width > 3840 || !canDecode(width, height)) {
+            height = Math.round(1920f * height / width) & ~1;
+            width = 1920;
+        }
+
+        String resolution = width + "x" + height;
+        prefs.edit()
+                .putString(RESOLUTION_PREF_STRING, resolution)
+                .putString("edit_diy_w_h", resolution)
+                .putString(FPS_PREF_STRING, DEFAULT_FPS)
+                .putInt(BITRATE_PREF_STRING, getDefaultBitrate(resolution, DEFAULT_FPS))
+                .apply();
+    }
+
+    private static boolean canDecode(int width, int height) {
+        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (codec.isEncoder() || codec.getName().startsWith("OMX.google.") || codec.getName().startsWith("c2.android.")) {
+                continue;
+            }
+            for (String type : codec.getSupportedTypes()) {
+                if (type.equalsIgnoreCase("video/avc") || type.equalsIgnoreCase("video/hevc")) {
+                    try {
+                        if (codec.getCapabilitiesForType(type).getVideoCapabilities().areSizeAndRateSupported(width, height, 60)) {
+                            return true;
+                        }
+                    } catch (IllegalArgumentException e) {
+                        e.printStackTrace();
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     public static PreferenceConfiguration readPreferences(Context context) {

@@ -3,20 +3,15 @@ package com.limelight.computers;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.StringReader;
-import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.discovery.DiscoveryService;
-import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
@@ -24,7 +19,6 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.mdns.MdnsComputer;
 import com.limelight.nvstream.mdns.MdnsDiscoveryListener;
 import com.limelight.utils.CacheHelper;
-import com.limelight.utils.NetHelper;
 import com.limelight.utils.ServerHelper;
 
 import android.app.Service;
@@ -34,7 +28,6 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.net.ConnectivityManager;
 import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
@@ -62,7 +55,9 @@ public class ComputerManagerService extends Service {
     private ComputerManagerListener listener = null;
     private final AtomicInteger activePolls = new AtomicInteger(0);
     private boolean pollingActive = false;
-    private final Lock defaultNetworkLock = new ReentrantLock();
+    private static final int PREFERRED_ADDRESS_WAIT_MS = 250;
+
+    private volatile Thread scanThread;
 
     private ConnectivityManager.NetworkCallback networkCallback;
 
@@ -136,18 +131,6 @@ public class ComputerManagerService extends Service {
                 dbManager.updateComputer(existingComputer);
             }
             else {
-                try {
-                    // If the active address is a site-local address (RFC 1918),
-                    // then use STUN to populate the external address field if
-                    // it's not set already.
-                    if (details.remoteAddress == null) {
-                        InetAddress addr = InetAddress.getByName(details.activeAddress.address);
-                        if (addr.isSiteLocalAddress()) {
-                            populateExternalAddress(details);
-                        }
-                    }
-                } catch (UnknownHostException ignored) {}
-
                 dbManager.updateComputer(details);
             }
         }
@@ -203,6 +186,7 @@ public class ComputerManagerService extends Service {
 
             // Start mDNS autodiscovery too
             discoveryBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
+            startScanning();
 
             synchronized (pollingTuples) {
                 for (PollingTuple tuple : pollingTuples) {
@@ -314,6 +298,7 @@ public class ComputerManagerService extends Service {
 
         // Stop polling
         pollingActive = false;
+        stopScanning();
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
                 if (tuple.thread != null) {
@@ -330,65 +315,62 @@ public class ComputerManagerService extends Service {
         return false;
     }
 
-    private void populateExternalAddress(ComputerDetails details) {
-        boolean boundToNetwork = false;
-        boolean activeNetworkIsVpn = NetHelper.isActiveNetworkVpn(this);
-        ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+    // mDNS often doesn't get through a phone's own hotspot, so also ask every address on the local networks.
+    // This also finds a known PC right away when it got a new address.
+    private void startScanning() {
+        stopScanning();
 
-        // Check if we're currently connected to a VPN which may send our
-        // STUN request from an unexpected interface
-        if (activeNetworkIsVpn) {
-            // Acquire the default network lock since we could be changing global process state
-            defaultNetworkLock.lock();
-
-            // On Lollipop or later, we can bind our process to the underlying interface
-            // to ensure our STUN request goes out on that interface or not at all (which is
-            // preferable to getting a VPN endpoint address back).
-            Network[] networks = connMgr.getAllNetworks();
-            for (Network net : networks) {
-                NetworkCapabilities netCaps = connMgr.getNetworkCapabilities(net);
-                if (netCaps != null) {
-                    if (!netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                            !netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        // This network looks like an underlying multicast-capable transport,
-                        // so let's guess that it's probably where our mDNS response came from.
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            if (connMgr.bindProcessToNetwork(net)) {
-                                boundToNetwork = true;
-                                break;
-                            }
-                        } else if (ConnectivityManager.setProcessDefaultNetwork(net)) {
-                            boundToNetwork = true;
-                            break;
+        scanThread = new Thread("Local network scan") {
+            @Override
+            public void run() {
+                int scans = 0;
+                while (!isInterrupted() && pollingActive && scanThread == this) {
+                    for (InetAddress address : LocalNetworks.findHosts(NvHTTP.DEFAULT_HTTP_PORT, onlineAddresses())) {
+                        if (isInterrupted()) {
+                            return;
                         }
+
+                        ComputerDetails details = new ComputerDetails();
+                        details.localAddress = new ComputerDetails.AddressTuple(address.getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT);
+                        try {
+                            addComputerBlocking(details);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+
+                    scans++;
+                    try {
+                        // Be quick while the user is waiting for the PC to appear
+                        Thread.sleep(!onlineAddresses().isEmpty() ? 30000 : scans < 20 ? 2000 : 8000);
+                    } catch (InterruptedException e) {
+                        return;
                     }
                 }
             }
+        };
+        scanThread.start();
+    }
 
-            // Perform the STUN request if we're not on a VPN or if we bound to a network
-            if (!activeNetworkIsVpn || boundToNetwork) {
-                String stunResolvedAddress = NvConnection.findExternalAddressForMdns("stun.moonlight-stream.org", 3478);
-                if (stunResolvedAddress != null) {
-                    // We don't know for sure what the external port is, so we will have to guess.
-                    // When we contact the PC (if we haven't already), it will update the port.
-                    details.remoteAddress = new ComputerDetails.AddressTuple(stunResolvedAddress, details.guessExternalPort());
+    private void stopScanning() {
+        Thread thread = scanThread;
+        scanThread = null;
+        if (thread != null) {
+            thread.interrupt();
+        }
+    }
+
+    private HashSet<String> onlineAddresses() {
+        HashSet<String> addresses = new HashSet<>();
+        synchronized (pollingTuples) {
+            for (PollingTuple tuple : pollingTuples) {
+                ComputerDetails.AddressTuple address = tuple.computer.activeAddress;
+                if (tuple.computer.state == ComputerDetails.State.ONLINE && address != null) {
+                    addresses.add(address.address);
                 }
-            }
-
-            // Unbind from the network
-            if (boundToNetwork) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    connMgr.bindProcessToNetwork(null);
-                } else {
-                    ConnectivityManager.setProcessDefaultNetwork(null);
-                }
-            }
-
-            // Unlock the network state
-            if (activeNetworkIsVpn) {
-                defaultNetworkLock.unlock();
             }
         }
+        return addresses;
     }
 
     private MdnsDiscoveryListener createDiscoveryListener() {
@@ -400,13 +382,6 @@ public class ComputerManagerService extends Service {
                 // Populate the computer template with mDNS info
                 if (computer.getLocalAddress() != null) {
                     details.localAddress = new ComputerDetails.AddressTuple(computer.getLocalAddress().getHostAddress(), computer.getPort());
-
-                    // Since we're on the same network, we can use STUN to find
-                    // our WAN address, which is also very likely the WAN address
-                    // of the PC. We can use this later to connect remotely.
-                    if (computer.getLocalAddress() instanceof Inet4Address) {
-                        populateExternalAddress(details);
-                    }
                 }
                 if (computer.getIpv6Address() != null) {
                     details.ipv6Address = new ComputerDetails.AddressTuple(computer.getIpv6Address().getHostAddress(), computer.getPort());
@@ -598,7 +573,7 @@ public class ComputerManagerService extends Service {
         }
     }
 
-    private void startParallelPollThread(ParallelPollTuple tuple, HashSet<ComputerDetails.AddressTuple> uniqueAddresses) {
+    private void startParallelPollThread(ParallelPollTuple tuple, final HashSet<ComputerDetails.AddressTuple> uniqueAddresses) {
         // Don't bother starting a polling thread for an address that doesn't exist
         // or if the address has already been polled with an earlier tuple
         if (tuple.address == null || !uniqueAddresses.add(tuple.address)) {
@@ -612,11 +587,11 @@ public class ComputerManagerService extends Service {
             public void run() {
                 ComputerDetails details = tryPollIp(tuple.existingDetails, tuple.address);
 
-                synchronized (tuple) {
+                synchronized (uniqueAddresses) {
                     tuple.complete = true; // Done
                     tuple.returnedDetails = details; // Polling result
 
-                    tuple.notify();
+                    uniqueAddresses.notifyAll();
                 }
             }
         };
@@ -638,52 +613,41 @@ public class ComputerManagerService extends Service {
         startParallelPollThread(remoteInfo, uniqueAddresses);
         startParallelPollThread(ipv6Info, uniqueAddresses);
 
+        ParallelPollTuple[] byPreference = {localInfo, manualInfo, remoteInfo, ipv6Info};
         try {
-            // Check local first
-            synchronized (localInfo) {
-                while (!localInfo.complete) {
-                    localInfo.wait();
-                }
+            // An address that got outdated takes seconds to time out, so don't wait for it when another one works.
+            // Only give the preferred addresses a moment to answer too.
+            long firstAnswerMs = 0;
+            synchronized (uniqueAddresses) {
+                while (true) {
+                    ParallelPollTuple best = null;
+                    boolean waiting = false;
+                    boolean preferredWaiting = false;
+                    for (ParallelPollTuple tuple : byPreference) {
+                        if (!tuple.complete) {
+                            waiting = true;
+                            preferredWaiting |= best == null;
+                        } else if (tuple.returnedDetails != null && best == null) {
+                            best = tuple;
+                        }
+                    }
 
-                if (localInfo.returnedDetails != null) {
-                    localInfo.returnedDetails.activeAddress = localInfo.address;
-                    return localInfo.returnedDetails;
-                }
-            }
-
-            // Now manual
-            synchronized (manualInfo) {
-                while (!manualInfo.complete) {
-                    manualInfo.wait();
-                }
-
-                if (manualInfo.returnedDetails != null) {
-                    manualInfo.returnedDetails.activeAddress = manualInfo.address;
-                    return manualInfo.returnedDetails;
-                }
-            }
-
-            // Now remote IPv4
-            synchronized (remoteInfo) {
-                while (!remoteInfo.complete) {
-                    remoteInfo.wait();
-                }
-
-                if (remoteInfo.returnedDetails != null) {
-                    remoteInfo.returnedDetails.activeAddress = remoteInfo.address;
-                    return remoteInfo.returnedDetails;
-                }
-            }
-
-            // Now global IPv6
-            synchronized (ipv6Info) {
-                while (!ipv6Info.complete) {
-                    ipv6Info.wait();
-                }
-
-                if (ipv6Info.returnedDetails != null) {
-                    ipv6Info.returnedDetails.activeAddress = ipv6Info.address;
-                    return ipv6Info.returnedDetails;
+                    long now = SystemClock.elapsedRealtime();
+                    if (best != null) {
+                        if (firstAnswerMs == 0) {
+                            firstAnswerMs = now;
+                        }
+                        long remainingMs = firstAnswerMs + PREFERRED_ADDRESS_WAIT_MS - now;
+                        if (!preferredWaiting || remainingMs <= 0) {
+                            best.returnedDetails.activeAddress = best.address;
+                            return best.returnedDetails;
+                        }
+                        uniqueAddresses.wait(remainingMs);
+                    } else if (waiting) {
+                        uniqueAddresses.wait();
+                    } else {
+                        return null;
+                    }
                 }
             }
         } finally {
@@ -694,8 +658,6 @@ public class ComputerManagerService extends Service {
             remoteInfo.interrupt();
             ipv6Info.interrupt();
         }
-
-        return null;
     }
 
     private boolean pollComputer(ComputerDetails details) throws InterruptedException {
@@ -966,4 +928,4 @@ class ReachabilityTuple {
         this.computer = computer;
         this.reachableAddress = reachableAddress;
     }
-}
+}

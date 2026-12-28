@@ -3,8 +3,6 @@ package com.limelight.grid;
 import android.content.Context;
 import android.view.View;
 import android.widget.ImageView;
-import android.widget.ProgressBar;
-import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import com.limelight.PcView;
@@ -50,45 +48,35 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
     }
 
     @Override
-    public void populateView(View parentView, ImageView imgView, RelativeLayout gridMask, ProgressBar prgView, TextView txtView, ImageView overlayView, PcView.ComputerObject obj) {
-        imgView.setImageResource(R.drawable.ic_computer);
-        if (obj.details.state == ComputerDetails.State.ONLINE) {
-            imgView.setAlpha(1.0f);
-        }
-        else {
-            imgView.setAlpha(0.4f);
-        }
-
-        if (obj.details.state == ComputerDetails.State.UNKNOWN) {
-            prgView.setVisibility(View.VISIBLE);
-        }
-        else {
-            prgView.setVisibility(View.INVISIBLE);
-        }
-
-        txtView.setText(obj.details.name);
-        if (obj.details.state == ComputerDetails.State.ONLINE) {
-            txtView.setAlpha(1.0f);
-        }
-        else {
-            txtView.setAlpha(0.4f);
+    public void populateView(View parentView, ImageView imgView, TextView txtView, PcView.ComputerObject obj) {
+        final ComputerDetails details = obj.details;
+        final int status;
+        final int color;
+        if (details.state == ComputerDetails.State.UNKNOWN) {
+            status = R.string.pc_status_searching;
+            color = R.color.z_off;
+        } else if (details.state == ComputerDetails.State.OFFLINE) {
+            status = R.string.pc_status_offline;
+            color = R.color.z_off;
+        } else if (details.pairState != PairingManager.PairState.PAIRED) {
+            status = R.string.pc_status_unpaired;
+            color = R.color.z_warn;
+        } else {
+            status = details.runningGameId != 0 ? R.string.pc_status_running : R.string.pc_status_ready;
+            color = R.color.z_ok;
         }
 
-        if (obj.details.state == ComputerDetails.State.OFFLINE) {
-            overlayView.setImageResource(R.drawable.ic_pc_offline);
-            overlayView.setAlpha(0.4f);
-            overlayView.setVisibility(View.VISIBLE);
+        final boolean online = details.state == ComputerDetails.State.ONLINE;
+        imgView.setAlpha(online ? 1.0f : 0.4f);
+        txtView.setAlpha(online ? 1.0f : 0.6f);
+        txtView.setText(details.name);
+
+        String statusText = context.getString(status);
+        if (online && details.activeAddress != null) {
+            statusText += " · " + details.activeAddress.address;
         }
-        // We must check if the status is exactly online and unpaired
-        // to avoid colliding with the loading spinner when status is unknown
-        else if (obj.details.state == ComputerDetails.State.ONLINE &&
-                obj.details.pairState == PairingManager.PairState.NOT_PAIRED) {
-            overlayView.setImageResource(R.drawable.ic_lock);
-            overlayView.setAlpha(1.0f);
-            overlayView.setVisibility(View.VISIBLE);
-        }
-        else {
-            overlayView.setVisibility(View.GONE);
-        }
+        ((TextView) parentView.findViewById(R.id.pc_status)).setText(statusText);
+        ((ImageView) parentView.findViewById(R.id.grid_overlay)).setColorFilter(context.getResources().getColor(color));
+        parentView.findViewById(R.id.pc_more).setOnClickListener(v -> parentView.showContextMenu());
     }
 }

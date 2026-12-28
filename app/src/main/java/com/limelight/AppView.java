@@ -319,6 +319,7 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
         TextView label = findViewById(R.id.appListText);
         setTitle(computerName);
         label.setText(computerName);
+        findViewById(R.id.backButton).setOnClickListener(v -> finish());
 
         this.prefConfig = PreferenceConfiguration.readPreferences(this);
 
@@ -707,7 +708,7 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
                 }
             }
         });
-        UiHelper.applyStatusBarPadding(listView);
+        UiHelper.applyNavigationBarPadding(listView);
         registerForContextMenu(listView);
         listView.requestFocus();
     }

@@ -4,8 +4,6 @@ import android.content.Context;
 import android.graphics.BitmapFactory;
 import android.view.View;
 import android.widget.ImageView;
-import android.widget.ProgressBar;
-import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import com.limelight.AppView;
@@ -162,26 +160,13 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     }
 
     @Override
-    public void populateView(View parentView, ImageView imgView, RelativeLayout gridMask, ProgressBar prgView, TextView txtView, ImageView overlayView, AppView.AppObject obj) {
+    public void populateView(View parentView, ImageView imgView, TextView txtView, AppView.AppObject obj) {
         // Let the cached asset loader handle it
         loader.populateImageView(obj.app, imgView, txtView);
 
-        if (obj.isRunning) {
-            // Show the play button overlay
-            overlayView.setImageResource(R.drawable.ic_play);
-            overlayView.setVisibility(View.VISIBLE);
-            gridMask.setBackgroundColor(0x66000000);
-        }
-        else {
-            overlayView.setVisibility(View.GONE);
-            gridMask.setBackgroundColor(0x00000000);
-        }
-
-        if (obj.isHidden) {
-            parentView.setAlpha(0.40f);
-        }
-        else {
-            parentView.setAlpha(1.0f);
-        }
+        TextView title = parentView.findViewById(R.id.app_title);
+        title.setText(obj.app.getAppName());
+        parentView.findViewById(R.id.app_running).setVisibility(obj.isRunning ? View.VISIBLE : View.GONE);
+        parentView.setAlpha(obj.isHidden ? 0.4f : 1.0f);
     }
 }

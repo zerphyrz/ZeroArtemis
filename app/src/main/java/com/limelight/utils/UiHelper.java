@@ -99,18 +99,14 @@ public class UiHelper {
         activity.getResources().updateConfiguration(config, activity.getResources().getDisplayMetrics());
     }
 
-    public static void applyStatusBarPadding(View view) {
+    // Lets a list scroll behind the navigation bar without hiding its last entries there
+    public static void applyNavigationBarPadding(View view) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // This applies the padding that we omitted in notifyNewRootView() on Q
-            view.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-                @Override
-                public WindowInsets onApplyWindowInsets(View view, WindowInsets windowInsets) {
-                    view.setPadding(view.getPaddingLeft(),
-                            view.getPaddingTop(),
-                            view.getPaddingRight(),
-                            windowInsets.getTappableElementInsets().bottom);
-                    return windowInsets;
-                }
+            final int bottom = view.getPaddingBottom();
+            view.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+                v.setPadding(v.getPaddingLeft(), v.getPaddingTop(), v.getPaddingRight(),
+                        bottom + windowInsets.getTappableElementInsets().bottom);
+                return windowInsets;
             });
             view.requestApplyInsets();
         }
