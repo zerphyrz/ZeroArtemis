@@ -48,7 +48,7 @@ jobs:
           path: apk
       - name: Install the host
         run: |
-          curl -sSfLo sunshine.deb https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-24.04-amd64.deb
+          curl -sSfLo sunshine.deb https://github.com/LizardByte/Sunshine/releases/download/v2025.924.154138/sunshine-ubuntu-24.04-amd64.deb
           sudo apt-get update -q
           sudo apt-get install -qy ./sunshine.deb xvfb openbox pulseaudio ffmpeg iptables
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
