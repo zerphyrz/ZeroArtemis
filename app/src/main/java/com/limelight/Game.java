@@ -2919,7 +2919,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     // The network may need a moment to come back
                     int reconnects = getIntent().getIntExtra(EXTRA_RECONNECTS, 0);
                     if (reconnects > 0 && reconnects < MAX_RECONNECTS && errorCode != 403) {
-                        reconnect();
+                        reconnect(errorCode);
                         return;
                     }
 
@@ -2979,7 +2979,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     stopConnection();
 
                     if (shouldReconnect(errorCode)) {
-                        reconnect();
+                        reconnect(errorCode);
                         return;
                     }
 
@@ -3040,12 +3040,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean shouldReconnect(int errorCode) {
         switch (errorCode) {
             case MoonBridge.ML_ERROR_GRACEFUL_TERMINATION:
-            case MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC:
-            case MoonBridge.ML_ERROR_NO_VIDEO_FRAME:
-            case MoonBridge.ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
             case MoonBridge.ML_ERROR_PROTECTED_CONTENT:
             case MoonBridge.ML_ERROR_FRAME_CONVERSION:
                 return false;
+            case MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC:
+            case MoonBridge.ML_ERROR_NO_VIDEO_FRAME:
+            case MoonBridge.ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
+                // Asking again doesn't help on the first try, but a PC that was just streaming may only need a moment
+                int reconnects = getIntent().getIntExtra(EXTRA_RECONNECTS, 0);
+                return reconnects > 0 && reconnects < MAX_RECONNECTS;
         }
 
         // Give up when it keeps failing right after connecting
@@ -3063,14 +3066,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
-    private void reconnect() {
+    private void reconnect(int errorCode) {
         boolean wasStable = connectedSinceMs != 0 && SystemClock.elapsedRealtime() - connectedSinceMs > 30000;
         Intent intent = new Intent(getIntent());
         intent.putExtra(EXTRA_RECONNECTS, wasStable ? 1 : getIntent().getIntExtra(EXTRA_RECONNECTS, 0) + 1);
-        LimeLog.info("Reconnecting after a lost connection");
+        LimeLog.info("Reconnecting after a lost connection, error " + errorCode);
 
         spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_reconnecting_title),
-                getResources().getString(R.string.conn_establishing_msg), true);
+                getResources().getString(R.string.conn_establishing_msg) + "\n" + getResources().getString(R.string.error_code_prefix) + " " + errorCode, true);
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
             // Leaving the stream or cancelling the dialog also cancels this
             if (!isFinishing() && !isDestroyed()) {

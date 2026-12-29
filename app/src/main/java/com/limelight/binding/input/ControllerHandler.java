@@ -1998,7 +1998,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             vibrationAttributes.setUsage(VibrationAttributes.USAGE_MEDIA);
         }
 
-        vm.vibrate(combo.combine(), vibrationAttributes.build());
+        try {
+            vm.vibrate(combo.combine(), vibrationAttributes.build());
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            // An odd controller must not end the stream
+            e.printStackTrace();
+        }
     }
 
     @TargetApi(31)
@@ -2056,7 +2061,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             vibrationAttributes.setUsage(VibrationAttributes.USAGE_MEDIA);
         }
 
-        vm.vibrate(combo.combine(), vibrationAttributes.build());
+        try {
+            vm.vibrate(combo.combine(), vibrationAttributes.build());
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            // An odd controller must not end the stream
+            e.printStackTrace();
+        }
     }
 
     private void rumbleSingleVibrator(Vibrator vibrator, short lowFreqMotor, short highFreqMotor) {
